@@ -30,6 +30,7 @@ Implementation Notes
 """
 
 import array
+import sys
 from traceback import print_exception
 
 import adafruit_usb_host_descriptors
@@ -115,7 +116,7 @@ def find_and_init_mouse(cursor_image=DEFAULT_CURSOR, subclass=SUBCLASS_BOOT):
                 mouse_device.detach_kernel_driver(intf)
 
         # set configuration on the mouse so we can use it
-        mouse_device.set_configuration()
+        _set_configuration(mouse_device)
 
         # load the mouse cursor bitmap
         mouse_tg = None
@@ -135,6 +136,22 @@ def find_and_init_mouse(cursor_image=DEFAULT_CURSOR, subclass=SUBCLASS_BOOT):
 
     # if no mouse found
     return None
+
+
+def _set_configuration(device):
+    """Set the device configuration, keeping CircuitPython's built-in keyboard working.
+
+    On CircuitPython, set_configuration() stops the built-in keyboard driver from
+    receiving reports when the keyboard is part of the same device (e.g. a
+    keyboard/touchpad combo receiver), so re-attach any attached driver afterwards.
+    """
+    keyboard_interfaces = []
+    if sys.implementation.name == "circuitpython":
+        keyboard_interfaces = [i for i in range(8) if device.is_kernel_driver_active(i)]
+    device.set_configuration()
+    for intf in keyboard_interfaces:
+        device.detach_kernel_driver(intf)
+        device.attach_kernel_driver(intf)
 
 
 def find_and_init_boot_mouse(cursor_image=DEFAULT_CURSOR, scale=1):
@@ -202,6 +219,14 @@ class BootMouse:
         self.endpoint = endpoint_address
         self.buffer = array.array("b", [0] * 4)
         self.was_attached = was_attached
+
+        # Some boot mice (e.g. 2.4G keyboard/touchpad combos) ignore boot protocol and
+        # prefix every report with a report ID. Find the mouse's ID so update() can skip it.
+        self._report_id = None
+        if type(self) is BootMouse:
+            self._report_id = _mouse_report_id(device, interface_index)
+            if self._report_id is not None:
+                self.buffer = array.array("b", [0] * 8)
 
         self.scale = scale
         """The scale of the group that the Mouse TileGrid will be put into.
@@ -289,8 +314,14 @@ class BootMouse:
         # update the mouse x and y coordinates
         # based on the delta values read from the mouse
         # Standard Boot Mouse: 3 bytes [Btn, X, Y]
+        # With a report ID: [ID, Btn, X, Y]; reports with other IDs are not mouse data.
+        offset = 0
+        if self._report_id is not None:
+            if self.buffer[0] != self._report_id:
+                return None
+            offset = 1
 
-        dx, dy = self.buffer[1:3]
+        dx, dy = self.buffer[1 + offset : 3 + offset]
         dx = int(round((dx / self.sensitivity), 0))
         dy = int(round((dy / self.sensitivity), 0))
         if self.tilegrid:
@@ -308,12 +339,44 @@ class BootMouse:
         for i, button in enumerate(BUTTONS):
             # check if each button is pressed using bitwise AND shifted
             # to the appropriate index for this button
-            if self.buffer[0] & (1 << i) != 0:
+            if self.buffer[offset] & (1 << i) != 0:
                 # append the button name to the string to show if
                 # it is being clicked.
                 self.pressed_btns.append(button)
 
         return tuple(self.pressed_btns)
+
+
+def _mouse_report_id(device, interface):
+    """Return the report ID of the mouse X axis in the interface's HID report
+    descriptor, or None if the descriptor has no report IDs or can't be read."""
+    try:
+        desc = array.array("B", [0] * 256)
+        # 0x81 = IN | standard | interface, 6 = GET_DESCRIPTOR, 0x22 = HID report
+        n = device.ctrl_transfer(0x81, 6, 0x2200, interface, desc)
+    except usb.core.USBError:
+        return None
+    if not isinstance(n, int) or n <= 0:
+        n = len(desc)
+    i = 0
+    usage_page = 0
+    report_id = None
+    while i < n:
+        prefix = desc[i]
+        size = (0, 1, 2, 4)[prefix & 3]
+        value = 0
+        for j in range(size):
+            if i + 1 + j < n:
+                value |= desc[i + 1 + j] << (8 * j)
+        tag = prefix & 0xFC
+        if tag == 0x04:  # Usage Page
+            usage_page = value
+        elif tag == 0x84:  # Report ID
+            report_id = value
+        elif tag == 0x08 and usage_page == 0x01 and value == 0x30:  # Usage X
+            return report_id
+        i += 1 + size
+    return None
 
 
 class ReportMouse(BootMouse):
